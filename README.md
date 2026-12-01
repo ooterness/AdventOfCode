@@ -88,3 +88,8 @@ The Rust crate contains one binary per solution. To solve Day 19, run "cargo run
 
 Environment: Ubuntu 24.03 / Cargo 1.91.1
 
+# 2026
+
+The Rust crate contains one binary per solution. To solve Day 19, run "cargo run --bin day19".
+
+Environment: Ubuntu 26.04 / Cargo 1.91.1
