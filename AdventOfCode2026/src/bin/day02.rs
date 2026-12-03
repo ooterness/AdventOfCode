@@ -1,4 +1,4 @@
-/// Advent of Code 2026, Day 1
+/// Advent of Code 2026, Day 2
 /// Copyright 2026 by Alex Utter
 
 use aocfetch;
@@ -53,6 +53,7 @@ fn part2(input: &str) -> u64 {
         if !unique.insert(next) { dupes += 1; }
     }
     // Brute-force search for the best permutation.
+    // (Worst case is 6! = 720 paths, which is quite reasonable.)
     let path_len = unique.len();
     let best_path = unique.into_iter()
         .permutations(path_len)
