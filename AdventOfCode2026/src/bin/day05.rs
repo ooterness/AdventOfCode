@@ -1,4 +1,4 @@
-/// Advent of Code 2026, Day 4
+/// Advent of Code 2026, Day 5
 /// Copyright 2026 by Alex Utter
 
 use aocfetch;
