@@ -5,12 +5,14 @@ use aocfetch;
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 use std::collections::HashMap;
-use std::collections::HashSet;
 use std::collections::LinkedList;
 use std::collections::VecDeque;
 
-const DEBUG_VERBOSE: bool = false;
-const SOLVE_PREFILL: bool = true;
+// Configuration options for speed and diagnostics.
+const DEBUG_VERBOSE: usize = 0;     // Verbosity level 0/1/2
+const MODE_BREADTH:  bool = false;  // Breadth-first or depth-first?
+const MODE_ONE_SEG:  bool = true;   // Iterate one loose end or all?
+const SOLVE_PREFILL: bool = true;   // Auto-fill after each step?
 
 // Bit-mask representing possible connections from a given tile.
 type Mask = u8;
@@ -188,8 +190,11 @@ impl Eq for Board {}
 
 impl Ord for Board {
     fn cmp(&self, other: &Self) -> Ordering {
-        self.fill.cmp(&other.fill)
-            .then_with(|| self.serial.cmp(&other.serial))
+        // For breadth first search only, set priority:
+        // (Note: BinaryHeap is a max-heap by default.)
+        other.segs.len().cmp(&self.segs.len())      // Lower is better
+            .then(self.fill.cmp(&other.fill))       // Higher is better
+            .then(self.serial.cmp(&other.serial))   // Don't-care
     }
 }
 
@@ -221,10 +226,10 @@ impl Board {
                 }
             }
         }
-        if DEBUG_VERBOSE { board.print("Before"); }
+        if DEBUG_VERBOSE > 1 { board.print_grid("Before"); }
         // Start filling in unknown tiles as best we can.
         board.fill_obvious();
-        if DEBUG_VERBOSE { board.print("After"); }
+        if DEBUG_VERBOSE > 1 { board.print_grid("After"); }
         return board;
     }
 
@@ -242,19 +247,36 @@ impl Board {
         self.segs.iter().filter(|seg| seg.is_loop()).count()
     }
 
-    // Is there a loop that doesn't fill the board? (Unsolveable state)
+    // Identify loose ends for all open segments, with overlap-count.
+    fn loose_ends(&self) -> HashMap<RowCol, usize> {
+        let mut count = HashMap::new();
+        for seg in self.segs.iter() {
+            if !seg.is_loop() {
+                *count.entry(seg.next.0).or_insert(0) += 1;
+                *count.entry(seg.next.1).or_insert(0) += 1;
+            }
+        }
+        return count;
+    }
+
+    // Is there a loop that doesn't fill the board? (Unsolveable)
     fn has_small_loop(&self) -> bool {
         let empty = self.area - self.fill;
         let loops = self.count_loops();
         return (loops > 1) || (loops > 0 && empty > 0);
     }
 
-    // Does any partial segment end in a dead-end? (Unsolveable state)
+    // Does any partial segment end in a dead-end? (Unsolveable)
     fn has_dead_end(&self) -> bool {
         let ok = self.is_solved() || self.segs.iter()
             .all(|seg| self.is_empty(&seg.next.0)
                     && self.is_empty(&seg.next.1));
         return !ok;
+    }
+
+    // Do three or more segments want the same next tile? (Unsolveable)
+    fn has_triple_point(&self) -> bool {
+        self.loose_ends().values().any(|&ct| ct >= 3)
     }
 
     // Is this board in a fully-solved state?
@@ -340,27 +362,26 @@ impl Board {
         }
     }
 
-    // Print the grid state, for diagnostics.
-    fn print(&self, label: &str) {
-        // Identify loose ends for all open segments.
-        let mut next = HashSet::<RowCol>::new();
-        for seg in self.segs.iter() {
-            if !seg.is_loop() {
-                next.insert(seg.next.0);
-                next.insert(seg.next.1);
-            }
-        }
-        // All of these loose ends should be open space.
-        assert!(next.iter().all(|&rc| self.grid.get(&rc) == Some(&'.')));
-        // Print the ASCII-art grid, substituting '*' for loose ends.
+    // Print a summary of the grid state, for diagnostics.
+    fn print_headline(&self, label: &str) {
         println!("{}: {} / {} tiles, {} segments",
             label, self.fill, self.area, self.segs.len());
+    }
+
+    // Print the grid state, for diagnostics.
+    fn print_grid(&self, label: &str) {
+        // Identify loose ends for all open segments.
+        // All of these loose ends should be open space.
+        let next = self.loose_ends();
+        assert!(next.keys().all(|&rc| self.grid.get(&rc) == Some(&'.')));
+        // Print the ASCII-art grid, substituting '*' for loose ends.
+        self.print_headline(label);
         for r in 0..self.rows {
             print!("  ");
             for c in 0..self.cols {
                 let rc = (r as i64, c as i64);
                 let ch1 = self.grid.get(&rc).cloned().unwrap_or('#');
-                let ch2 = if next.contains(&rc) {'*'} else {ch1};
+                let ch2 = if next.contains_key(&rc) {'*'} else {ch1};
                 print!("{}", ch2);
             }
             println!();
@@ -383,8 +404,7 @@ impl Board {
             }
         }
         // Print the modified character grid.
-        println!("{}: {} / {} tiles, {} segments",
-            label, self.fill, self.area, self.segs.len());
+        self.print_headline(label);
         for r in 0..self.rows {
             print!("  ");
             for c in 0..self.cols {
@@ -394,7 +414,6 @@ impl Board {
             }
             println!();
         }
-        
     }
 
     // Calculate the repair time using the designated method.
@@ -417,6 +436,8 @@ impl Board {
     }
 
     // Suggest next move(s) to continue filling in the board.
+    // If MODE_ONE_SEG is set, only consider the head of one Segment.
+    // Otherwise, suggest all branches from all open Segments.
     fn suggest(&self) -> Vec<(RowCol,char)> {
         let mut result = Vec::new();
         for seg in self.segs.iter() {
@@ -428,52 +449,75 @@ impl Board {
                     .filter(|&ch| seg.adj(rc, ch))
                     .map(|ch| (rc, ch));
                 result.extend(ext);
+                if MODE_ONE_SEG { return result; }
             }
         }
         return result;
+    }
+
+    // Identify possible next states.
+    fn search(&self) -> Vec<Self> {
+        let mut queue = Vec::new();
+        for (rc, ch) in self.suggest().into_iter() {
+            let mut next = self.clone();
+            next.fill_tile(rc, ch);
+            if DEBUG_VERBOSE > 1 {
+                println!("Inserting '{}' at ({}, {})", ch, rc.0, rc.1);
+                next.print_grid("Next-Grid");
+                next.print_segs("Next-Segs");
+            }
+            if SOLVE_PREFILL {
+                next.fill_obvious();
+            }
+            if DEBUG_VERBOSE > 0 {
+                next.print_headline("Search");
+            } else if DEBUG_VERBOSE > 1 {
+                next.print_grid("Fill-Segs");
+                next.print_segs("Fill-Segs");
+            }
+            if next.has_small_loop() || next.has_dead_end() || next.has_triple_point() {
+                if DEBUG_VERBOSE > 1 {
+                    println!("  Unsolvable state:{}{}{}",
+                        if next.has_small_loop()    {" Loop"} else {""},
+                        if next.has_dead_end()      {" Dead"} else {""},
+                        if next.has_triple_point()  {" Trip"} else {""});
+                }
+            } else {
+                queue.push(next);
+            }
+        }
+        return queue;
     }
 
     // Attempt to find a solution that fills the entire board.
     fn solve(&self) -> Option<Self> {
         if self.is_solved() {
             // Special case for already-solved inputs.
-            Some(self.clone())
-        } else {
+            return Some(self.clone());
+        } else if MODE_BREADTH {
             // Breadth-first search, prioritized by remaining empty space.
             let mut queue = BinaryHeap::from([self.clone()]);
             while let Some(state) = queue.pop() {
-                for (rc, ch) in state.suggest().into_iter() {
-                    let mut next = state.clone();
-                    next.fill_tile(rc, ch);
-                    if DEBUG_VERBOSE {
-                        println!("Inserting '{}' at ({}, {})", ch, rc.0, rc.1);
-                        next.print("Next-Grid");
-                        next.print_segs("Next-Segs");
-                    }
-                    if SOLVE_PREFILL {
-                        next.fill_obvious();
-                    }
-                    if DEBUG_VERBOSE {
-                        next.print("Fill-Segs");
-                        next.print_segs("Fill-Segs");
-                    }
+                for next in state.search().into_iter() {
                     if next.is_solved() {
-                        if DEBUG_VERBOSE { next.print("Final"); }
+                        if DEBUG_VERBOSE > 0 { next.print_grid("Final"); }
                         return Some(next);      // Solution found!
-                    } else if next.has_small_loop() || next.has_dead_end() {
-                        if DEBUG_VERBOSE {
-                            println!("  Unsolvable state:{}{}",
-                                if next.has_small_loop() {" Loop"} else {""},
-                                if next.has_dead_end()   {" Dead"} else {""});
-                        }
-                        continue;               // Unsolveable state
                     } else {
-                        queue.push(next);
+                        queue.push(next);       // Continue searching
                     }
                 }
             }
-            return None;                        // No solution
+        } else {
+            // Depth-first search using recursion.
+            for next in self.search().into_iter() {
+                if let Some(soln) = next.solve() {
+                    if DEBUG_VERBOSE > 0 { next.print_grid("Final"); }
+                    return Some(soln);          // Solution found!
+                }
+            }
         }
+        // No solution on this branch.
+        return None;
     }
 }
 
