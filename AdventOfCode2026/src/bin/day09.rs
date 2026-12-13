@@ -2,12 +2,15 @@
 /// Copyright 2026 by Alex Utter
 
 use aocfetch;
+use std::cmp::Ordering;
+use std::collections::BinaryHeap;
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::collections::LinkedList;
 use std::collections::VecDeque;
 
-const DEBUG_VERBOSE: bool = true;
-const SOLVE_PREFILL: bool = false;
+const DEBUG_VERBOSE: bool = false;
+const SOLVE_PREFILL: bool = true;
 
 // Bit-mask representing possible connections from a given tile.
 type Mask = u8;
@@ -73,7 +76,7 @@ fn tile_adj(rc: &RowCol, ch: char) -> [RowCol;2] {
 }
 
 // A segment represents a chain of connected tiles.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 struct Segment {
     tiles: HashMap<RowCol,char>,    // List of tiles in this segment
     ends: (RowCol, RowCol),         // Coordinate for each end
@@ -101,11 +104,6 @@ impl Segment {
         let adj = tile_adj(&rc, tile);
         return (rc == self.next.0 && adj.contains(&self.ends.0))
             || (rc == self.next.1 && adj.contains(&self.ends.1));
-    }
-
-    // How many tiles in this segment?
-    fn len(&self) -> usize {
-        self.tiles.len()
     }
 
     // If a new tile connects to this segment, add it and return true.
@@ -144,13 +142,55 @@ impl Segment {
     }
 }
 
-#[derive(Clone)]
+// Complete board state.
+#[derive(Debug)]
 struct Board {
     grid: HashMap<RowCol, char>,    // Letter for each grid cell
-    segs: LinkedList<Box<Segment>>, // Contiguous wire segments
+    segs: LinkedList<Segment>,      // Contiguous wire segments
     area: usize,                    // Total available area for wires
+    fill: usize,                    // Number of wires currently filled
     rows: usize,                    // Size of the grid boundary
     cols: usize,                    // Size of the grid boundary
+    serial: usize,                  // Serial number for strict ordering
+}
+
+// Override "clone" to use a global serial-number counter.
+// (This allows us to use strict ordering for BinaryHeap.)
+static mut BOARD_COUNT: usize = 0usize;
+impl Clone for Board {
+    fn clone(&self) -> Self {
+        let serial = unsafe { BOARD_COUNT += 1; BOARD_COUNT };
+        Board {
+            grid: self.grid.clone(),
+            segs: self.segs.clone(),
+            area: self.area.clone(),
+            fill: self.fill.clone(),
+            rows: self.rows.clone(),
+            cols: self.cols.clone(),
+            serial: serial,
+        }
+    }
+}
+
+impl PartialOrd for Board {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for Board {
+    fn eq(&self, other: &Self) -> bool {
+        self.serial == other.serial
+    }
+}
+
+impl Eq for Board {}
+
+impl Ord for Board {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.fill.cmp(&other.fill)
+            .then_with(|| self.serial.cmp(&other.serial))
+    }
 }
 
 impl Board {
@@ -158,6 +198,7 @@ impl Board {
     // that are already fully constrained (i.e., Part 1).
     fn new(input: &str) -> Self {
         // Initial pass to determine overall size.
+        let serial = unsafe { BOARD_COUNT += 1; BOARD_COUNT };
         let rows = input.trim().lines().count();
         let cols = input.trim().lines()
             .map(|line| line.trim().chars().count()).max().unwrap();
@@ -165,8 +206,10 @@ impl Board {
             grid: HashMap::new(),
             segs: LinkedList::new(),
             area: 0usize,
+            fill: 0usize,
             rows: rows,
             cols: cols,
+            serial: serial,
         };
         // Read the input string, storing fixed tile values.
         for (r,line) in input.trim().lines().enumerate() {
@@ -194,22 +237,29 @@ impl Board {
         }
     }
 
-    // Does this board have an incomplete loop? (i.e., unsolveable state)
+    // Count the number of complete loop(s).
+    fn count_loops(&self) -> usize {
+        self.segs.iter().filter(|seg| seg.is_loop()).count()
+    }
+
+    // Is there a loop that doesn't fill the board? (Unsolveable state)
     fn has_small_loop(&self) -> bool {
-        let filled: usize = self.segs.iter()
-            .map(|seg| seg.len()).sum();
-        let loops: usize = self.segs.iter()
-            .filter(|seg| seg.is_loop()).count();
-        return (loops > 1) || ((loops > 0) && (filled < self.area));
+        let empty = self.area - self.fill;
+        let loops = self.count_loops();
+        return (loops > 1) || (loops > 0 && empty > 0);
+    }
+
+    // Does any partial segment end in a dead-end? (Unsolveable state)
+    fn has_dead_end(&self) -> bool {
+        let ok = self.is_solved() || self.segs.iter()
+            .all(|seg| self.is_empty(&seg.next.0)
+                    && self.is_empty(&seg.next.1));
+        return !ok;
     }
 
     // Is this board in a fully-solved state?
     fn is_solved(&self) -> bool {
-        let filled: usize = self.segs.iter()
-            .map(|seg| seg.len()).sum();
-        let loops: usize = self.segs.iter()
-            .map(|seg| seg.is_loop()).count();
-        return (filled == self.area) && (loops == 1);
+        (self.area == self.fill) && (self.count_loops() == 1)
     }
 
     // For a given empty location, check adjacent tiles to determine
@@ -245,17 +295,24 @@ impl Board {
             assert_eq!(prev, '.', "Tile at ({}, {}) is already filled.", rc.0, rc.1);
         }
         if tile != '.' {
+            self.fill += 1;
             let mut iter = self.segs.extract_if(|seg| seg.adj(rc, tile));
             if let Some(mut seg0) = iter.next() {
                 // Add the new tile to the first adjacent segment.
                 // If there's a second, merge it and discard.
-                seg0.extend(rc, tile);
-                if let Some(seg1) = iter.next() { seg0.merge(*seg1); }
+                // There should never be a third.
+                assert!(seg0.extend(rc, tile));
+                if let Some(seg1) = iter.next() {
+                    assert!(seg0.merge(seg1));
+                }
+                if let Some(_) = iter.next() {
+                    panic!("Unexpected three-segment merge.");
+                }
                 self.segs.push_back(seg0);
             } else {
                 // No adjacent segments, create a new one.
                 let seg0 = Segment::new(rc, tile);
-                self.segs.push_back(Box::new(seg0));
+                self.segs.push_back(seg0);
             }
         }
     }
@@ -285,15 +342,59 @@ impl Board {
 
     // Print the grid state, for diagnostics.
     fn print(&self, label: &str) {
-        println!("{}:", label);
+        // Identify loose ends for all open segments.
+        let mut next = HashSet::<RowCol>::new();
+        for seg in self.segs.iter() {
+            if !seg.is_loop() {
+                next.insert(seg.next.0);
+                next.insert(seg.next.1);
+            }
+        }
+        // All of these loose ends should be open space.
+        assert!(next.iter().all(|&rc| self.grid.get(&rc) == Some(&'.')));
+        // Print the ASCII-art grid, substituting '*' for loose ends.
+        println!("{}: {} / {} tiles, {} segments",
+            label, self.fill, self.area, self.segs.len());
         for r in 0..self.rows {
+            print!("  ");
             for c in 0..self.cols {
                 let rc = (r as i64, c as i64);
-                let ch = self.grid.get(&rc).unwrap_or(&'#');
+                let ch1 = self.grid.get(&rc).cloned().unwrap_or('#');
+                let ch2 = if next.contains(&rc) {'*'} else {ch1};
+                print!("{}", ch2);
+            }
+            println!();
+        }
+    }
+
+    // Print the segment state, for diagnostics.
+    fn print_segs(&self, label: &str) {
+        // Start with a grid showing only the empty spaces.
+        let mut grid: HashMap<RowCol, char> = self.grid.iter()
+            .map(|(rc, ch)| (*rc, *ch))
+            .filter(|(_, ch)| *ch == '.').collect();
+        // Pre-processing to identify different segments.
+        for (n, seg) in self.segs.iter().enumerate() {
+            for &rc in seg.tiles.keys() {
+                // Mark each contiguous segment with a number.
+                if let Some(ch) = char::from_digit((n % 16) as u32, 16) {
+                    assert_eq!(grid.insert(rc, ch), None);
+                }
+            }
+        }
+        // Print the modified character grid.
+        println!("{}: {} / {} tiles, {} segments",
+            label, self.fill, self.area, self.segs.len());
+        for r in 0..self.rows {
+            print!("  ");
+            for c in 0..self.cols {
+                let rc = (r as i64, c as i64);
+                let ch = grid.get(&rc).cloned().unwrap_or('#');
                 print!("{}", ch);
             }
             println!();
         }
+        
     }
 
     // Calculate the repair time using the designated method.
@@ -317,46 +418,61 @@ impl Board {
 
     // Suggest next move(s) to continue filling in the board.
     fn suggest(&self) -> Vec<(RowCol,char)> {
-        let seg     = self.segs.iter().next().unwrap();
-        let rc      = seg.next.0;
-        let mask    = self.can_connect(&rc);
-        assert_eq!(self.grid.get(&rc), Some(&'.'), "Next tile is not empty.");
-        return ['|', '-', 'F', '7', 'L', 'J'].into_iter()
-            .filter(|&ch| char2mask(ch) & !mask == 0)
-            .filter(|&ch| seg.adj(rc, ch))
-            .map(|ch| (rc, ch)).collect();
-    }
-
-    // Helper function for solve().
-    fn solve_inner(&self) -> Option<Self> {
-        // Recursive depth-first-search...
-        for (rc,ch) in self.suggest().into_iter() {
-            let mut next = self.clone();
-            next.fill_tile(rc, ch);
-            if DEBUG_VERBOSE { next.print("Next"); }
-            if SOLVE_PREFILL { next.fill_obvious(); }
-            if DEBUG_VERBOSE { next.print("Fill"); }
-            if next.is_solved() {
-                if DEBUG_VERBOSE { next.print("Final"); }
-                return Some(next);      // Solution found!
-            } else if next.has_small_loop() {
-                if DEBUG_VERBOSE { println!("Loop detected at ({}, {})", rc.0, rc.1); }
-                continue;               // Dead-end, abort
-            } else if let Some(soln) = next.solve_inner() {
-                return Some(soln);      // Continue recursively
+        let mut result = Vec::new();
+        for seg in self.segs.iter() {
+            for rc in [seg.next.0, seg.next.1] {
+                assert!(self.is_empty(&rc));
+                let mask = self.can_connect(&rc);
+                let ext = ['|', '-', 'F', '7', 'L', 'J'].into_iter()
+                    .filter(|&ch| char2mask(ch) & !mask == 0)
+                    .filter(|&ch| seg.adj(rc, ch))
+                    .map(|ch| (rc, ch));
+                result.extend(ext);
             }
         }
-        if DEBUG_VERBOSE { println!("Retreating..."); }
-        return None;                        // Unsolveable branch
+        return result;
     }
 
-    // Find a solution that fills the entire board.
+    // Attempt to find a solution that fills the entire board.
     fn solve(&self) -> Option<Self> {
-        // Special case for already-solved inputs.
         if self.is_solved() {
+            // Special case for already-solved inputs.
             Some(self.clone())
         } else {
-            self.solve_inner()
+            // Breadth-first search, prioritized by remaining empty space.
+            let mut queue = BinaryHeap::from([self.clone()]);
+            while let Some(state) = queue.pop() {
+                for (rc, ch) in state.suggest().into_iter() {
+                    let mut next = state.clone();
+                    next.fill_tile(rc, ch);
+                    if DEBUG_VERBOSE {
+                        println!("Inserting '{}' at ({}, {})", ch, rc.0, rc.1);
+                        next.print("Next-Grid");
+                        next.print_segs("Next-Segs");
+                    }
+                    if SOLVE_PREFILL {
+                        next.fill_obvious();
+                    }
+                    if DEBUG_VERBOSE {
+                        next.print("Fill-Segs");
+                        next.print_segs("Fill-Segs");
+                    }
+                    if next.is_solved() {
+                        if DEBUG_VERBOSE { next.print("Final"); }
+                        return Some(next);      // Solution found!
+                    } else if next.has_small_loop() || next.has_dead_end() {
+                        if DEBUG_VERBOSE {
+                            println!("  Unsolvable state:{}{}",
+                                if next.has_small_loop() {" Loop"} else {""},
+                                if next.has_dead_end()   {" Dead"} else {""});
+                        }
+                        continue;               // Unsolveable state
+                    } else {
+                        queue.push(next);
+                    }
+                }
+            }
+            return None;                        // No solution
         }
     }
 }
