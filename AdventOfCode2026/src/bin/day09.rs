@@ -10,9 +10,10 @@ use std::collections::VecDeque;
 
 // Configuration options for speed and diagnostics.
 const DEBUG_VERBOSE: usize = 1;     // Verbosity level 0/1/2
-const MODE_BREADTH:  bool = false;  // Breadth-first or depth-first?
+const MODE_BREADTH:  bool = true;   // Breadth-first or depth-first?
 const MODE_ONE_SEG:  bool = true;   // Iterate one loose end or all?
 const SOLVE_PREFILL: bool = true;   // Auto-fill after each step?
+const SORT_BY_FILL:  bool = true;   // Prioritize area or segments?
 
 // Bit-mask representing possible connections from a given tile.
 type Mask = u8;
@@ -188,9 +189,15 @@ impl Ord for Board {
     fn cmp(&self, other: &Self) -> Ordering {
         // For breadth first search only, set priority:
         // (Note: BinaryHeap is a max-heap by default.)
-        other.segs.len().cmp(&self.segs.len())      // Lower is better
-            .then(self.fill.cmp(&other.fill))       // Higher is better
-            .then(self.serial.cmp(&other.serial))   // Don't-care
+        if SORT_BY_FILL {
+            self.fill.cmp(&other.fill)                          // Higher is better
+                .then(other.segs.len().cmp(&self.segs.len()))   // Lower is better
+                .then(self.serial.cmp(&other.serial))           // Don't-care
+        } else {
+            other.segs.len().cmp(&self.segs.len())              // Lower is better
+                .then(self.fill.cmp(&other.fill))               // Higher is better
+                .then(self.serial.cmp(&other.serial))           // Don't-care
+        }
     }
 }
 
@@ -411,9 +418,11 @@ impl Board {
         for seg in self.segs.iter() {
             for rc in [seg.next.0, seg.next.1] {
                 assert!(self.is_empty(&rc));
-                let mask = self.can_connect(&rc);
+                let mask1 = !self.can_connect(&rc);
+                let mask2 = self.must_connect(&rc);
                 let ext = ['|', '-', 'F', '7', 'L', 'J'].into_iter()
-                    .filter(|&ch| char2mask(ch) & !mask == 0)
+                    .filter(|&ch| char2mask(ch) & mask1 == 0)
+                    .filter(|&ch| char2mask(ch) & mask2 == mask2)
                     .filter(|&ch| seg.adj(rc, ch))
                     .map(|ch| (rc, ch));
                 result.extend(ext);
