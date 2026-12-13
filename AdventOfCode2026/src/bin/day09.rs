@@ -9,7 +9,7 @@ use std::collections::LinkedList;
 use std::collections::VecDeque;
 
 // Configuration options for speed and diagnostics.
-const DEBUG_VERBOSE: usize = 0;     // Verbosity level 0/1/2
+const DEBUG_VERBOSE: usize = 1;     // Verbosity level 0/1/2
 const MODE_BREADTH:  bool = false;  // Breadth-first or depth-first?
 const MODE_ONE_SEG:  bool = true;   // Iterate one loose end or all?
 const SOLVE_PREFILL: bool = true;   // Auto-fill after each step?
@@ -80,9 +80,8 @@ fn tile_adj(rc: &RowCol, ch: char) -> [RowCol;2] {
 // A segment represents a chain of connected tiles.
 #[derive(Clone, Debug)]
 struct Segment {
-    tiles: HashMap<RowCol,char>,    // List of tiles in this segment
-    ends: (RowCol, RowCol),         // Coordinate for each end
-    next: (RowCol, RowCol),         // Coordinate connecting to each end
+    ends: (RowCol, RowCol),     // Ends of the chain
+    next: (RowCol, RowCol),     // Next tile for each end
 }
 
 impl Segment {
@@ -90,7 +89,6 @@ impl Segment {
     fn new(rc:RowCol, tile:char) -> Self {
         let adj = tile_adj(&rc, tile);
         Segment {
-            tiles: HashMap::from([(rc, tile)]),
             ends: (rc, rc),
             next: (adj[0], adj[1]),
         }
@@ -118,12 +116,11 @@ impl Segment {
             self.next.1 = if adj[0] == self.ends.1 {adj[1]} else {adj[0]};
             self.ends.1 = rc;
         } else { return false; }
-        self.tiles.insert(rc, tile);
         return true;
     }
 
     // If two segments connect, merge them and return true.
-    fn merge(&mut self, mut other: Segment) -> bool {
+    fn merge(&mut self, other: Segment) -> bool {
         if self.ends.0 == other.next.0 {
             self.ends.0 = other.ends.1;
             self.next.0 = other.next.1;
@@ -139,7 +136,6 @@ impl Segment {
         } else {
             return false;
         }
-        self.tiles.extend(other.tiles.drain());
         return true;
     }
 }
@@ -388,34 +384,6 @@ impl Board {
         }
     }
 
-    // Print the segment state, for diagnostics.
-    fn print_segs(&self, label: &str) {
-        // Start with a grid showing only the empty spaces.
-        let mut grid: HashMap<RowCol, char> = self.grid.iter()
-            .map(|(rc, ch)| (*rc, *ch))
-            .filter(|(_, ch)| *ch == '.').collect();
-        // Pre-processing to identify different segments.
-        for (n, seg) in self.segs.iter().enumerate() {
-            for &rc in seg.tiles.keys() {
-                // Mark each contiguous segment with a number.
-                if let Some(ch) = char::from_digit((n % 16) as u32, 16) {
-                    assert_eq!(grid.insert(rc, ch), None);
-                }
-            }
-        }
-        // Print the modified character grid.
-        self.print_headline(label);
-        for r in 0..self.rows {
-            print!("  ");
-            for c in 0..self.cols {
-                let rc = (r as i64, c as i64);
-                let ch = grid.get(&rc).cloned().unwrap_or('#');
-                print!("{}", ch);
-            }
-            println!();
-        }
-    }
-
     // Calculate the repair time using the designated method.
     fn score(&self) -> i64 {
         let mut total = 0i64;
@@ -464,7 +432,6 @@ impl Board {
             if DEBUG_VERBOSE > 1 {
                 println!("Inserting '{}' at ({}, {})", ch, rc.0, rc.1);
                 next.print_grid("Next-Grid");
-                next.print_segs("Next-Segs");
             }
             if SOLVE_PREFILL {
                 next.fill_obvious();
@@ -473,7 +440,6 @@ impl Board {
                 next.print_headline("Search");
             } else if DEBUG_VERBOSE > 1 {
                 next.print_grid("Fill-Segs");
-                next.print_segs("Fill-Segs");
             }
             if next.has_small_loop() || next.has_dead_end() || next.has_triple_point() {
                 if DEBUG_VERBOSE > 1 {
