@@ -2,18 +2,10 @@
 /// Copyright 2026 by Alex Utter
 
 use aocfetch;
-use std::cmp::Ordering;
-use std::collections::BinaryHeap;
-use std::collections::HashMap;
-use std::collections::LinkedList;
-use std::collections::VecDeque;
+use std::collections::HashSet;
 
-// Configuration options for speed and diagnostics.
-const DEBUG_VERBOSE: usize = 1;     // Verbosity level 0/1/2
-const MODE_BREADTH:  bool = true;   // Breadth-first or depth-first?
-const MODE_ONE_SEG:  bool = true;   // Iterate one loose end or all?
-const SOLVE_PREFILL: bool = true;   // Auto-fill after each step?
-const SORT_BY_FILL:  bool = true;   // Prioritize area or segments?
+// Diagnostic verbosity level (0/1/2)
+const DEBUG_VERBOSE: usize = 0;
 
 // Bit-mask representing possible connections from a given tile.
 type Mask = u8;
@@ -27,6 +19,7 @@ const MASK_SE : Mask = MASK_S | MASK_E; // "F" = 5us
 const MASK_SW : Mask = MASK_S | MASK_W; // "7" = 7us
 const MASK_NE : Mask = MASK_N | MASK_E; // "L" = 11us
 const MASK_NW : Mask = MASK_N | MASK_W; // "J" = 13us
+const MASK_ANY : Mask = MASK_N | MASK_S | MASK_E | MASK_W;
 
 // Convert connection-mask to/from the corresponding ASCII-art symbol.
 fn char2mask(tile: char) -> Mask {
@@ -65,140 +58,26 @@ fn rc_adj(rc: &RowCol) -> [RowCol;4] {
     [rc_n(rc), rc_s(rc), rc_e(rc), rc_w(rc)]
 }
 
-// Given a tile with a wire, return the connecting coordinates.
-fn tile_adj(rc: &RowCol, ch: char) -> [RowCol;2] {
-    match ch {
-        '|' => [rc_n(rc), rc_s(rc)],
-        '-' => [rc_e(rc), rc_w(rc)],
-        'F' => [rc_s(rc), rc_e(rc)],
-        '7' => [rc_s(rc), rc_w(rc)],
-        'L' => [rc_n(rc), rc_e(rc)],
-        'J' => [rc_n(rc), rc_w(rc)],
-        _ => panic!("Tile must contain a wire."),
-    }
-}
-
-// A segment represents a chain of connected tiles.
-#[derive(Clone, Debug)]
-struct Segment {
-    ends: (RowCol, RowCol),     // Ends of the chain
-    next: (RowCol, RowCol),     // Next tile for each end
-}
-
-impl Segment {
-    // Create a new segment containing a single tile.
-    fn new(rc:RowCol, tile:char) -> Self {
-        let adj = tile_adj(&rc, tile);
-        Segment {
-            ends: (rc, rc),
-            next: (adj[0], adj[1]),
-        }
-    }
-
-    // Is this segment a loop?
-    fn is_loop(&self) -> bool {
-        (self.ends.0 == self.next.1) || (self.ends.1 == self.next.0)
-    }
-
-    // Could a tile connect to one end of this segment?
-    fn adj(&self, rc:RowCol, tile:char) -> bool {
-        let adj = tile_adj(&rc, tile);
-        return (rc == self.next.0 && adj.contains(&self.ends.0))
-            || (rc == self.next.1 && adj.contains(&self.ends.1));
-    }
-
-    // If a new tile connects to this segment, add it and return true.
-    fn extend(&mut self, rc:RowCol, tile:char) -> bool {
-        let adj = tile_adj(&rc, tile);
-        if rc == self.next.0 {
-            self.next.0 = if adj[0] == self.ends.0 {adj[1]} else {adj[0]};
-            self.ends.0 = rc;
-        } else if rc == self.next.1 {
-            self.next.1 = if adj[0] == self.ends.1 {adj[1]} else {adj[0]};
-            self.ends.1 = rc;
-        } else { return false; }
-        return true;
-    }
-
-    // If two segments connect, merge them and return true.
-    fn merge(&mut self, other: Segment) -> bool {
-        if self.ends.0 == other.next.0 {
-            self.ends.0 = other.ends.1;
-            self.next.0 = other.next.1;
-        } else if self.ends.0 == other.next.1 {
-            self.ends.0 = other.ends.0;
-            self.next.0 = other.next.0;
-        } else if self.ends.1 == other.next.0 {
-            self.ends.1 = other.ends.1;
-            self.next.1 = other.next.1;
-        } else if self.ends.1 == other.next.1 {
-            self.ends.1 = other.ends.0;
-            self.next.1 = other.next.0;
-        } else {
-            return false;
-        }
-        return true;
+// Paired location and direction.
+type Step = (RowCol, Mask);
+fn step_next(step:Step) -> Step {
+    match step.1 {
+        MASK_N => (rc_n(&step.0), step.1),
+        MASK_S => (rc_s(&step.0), step.1),
+        MASK_E => (rc_e(&step.0), step.1),
+        _      => (rc_w(&step.0), step.1),
     }
 }
 
 // Complete board state.
-#[derive(Debug)]
+#[derive(Clone)]
 struct Board {
-    grid: HashMap<RowCol, char>,    // Letter for each grid cell
-    segs: LinkedList<Segment>,      // Contiguous wire segments
-    area: usize,                    // Total available area for wires
-    fill: usize,                    // Number of wires currently filled
-    rows: usize,                    // Size of the grid boundary
-    cols: usize,                    // Size of the grid boundary
-    serial: usize,                  // Serial number for strict ordering
-}
-
-// Override "clone" to use a global serial-number counter.
-// (This allows us to use strict ordering for BinaryHeap.)
-static mut BOARD_COUNT: usize = 0usize;
-impl Clone for Board {
-    fn clone(&self) -> Self {
-        let serial = unsafe { BOARD_COUNT += 1; BOARD_COUNT };
-        Board {
-            grid: self.grid.clone(),
-            segs: self.segs.clone(),
-            area: self.area.clone(),
-            fill: self.fill.clone(),
-            rows: self.rows.clone(),
-            cols: self.cols.clone(),
-            serial: serial,
-        }
-    }
-}
-
-impl PartialOrd for Board {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl PartialEq for Board {
-    fn eq(&self, other: &Self) -> bool {
-        self.serial == other.serial
-    }
-}
-
-impl Eq for Board {}
-
-impl Ord for Board {
-    fn cmp(&self, other: &Self) -> Ordering {
-        // For breadth first search only, set priority:
-        // (Note: BinaryHeap is a max-heap by default.)
-        if SORT_BY_FILL {
-            self.fill.cmp(&other.fill)                          // Higher is better
-                .then(other.segs.len().cmp(&self.segs.len()))   // Lower is better
-                .then(self.serial.cmp(&other.serial))           // Don't-care
-        } else {
-            other.segs.len().cmp(&self.segs.len())              // Lower is better
-                .then(self.fill.cmp(&other.fill))               // Higher is better
-                .then(self.serial.cmp(&other.serial))           // Don't-care
-        }
-    }
+    grid: Vec<char>,        // Letter for each grid cell
+    empty: HashSet<RowCol>, // List of empty tiles
+    area: usize,            // Number of filled tiles for solution
+    fill: usize,            // Number of non-empty tiles
+    rows: usize,            // Size of the grid boundary
+    cols: usize,            // Size of the grid boundary
 }
 
 impl Board {
@@ -206,262 +85,290 @@ impl Board {
     // that are already fully constrained (i.e., Part 1).
     fn new(input: &str) -> Self {
         // Initial pass to determine overall size.
-        let serial = unsafe { BOARD_COUNT += 1; BOARD_COUNT };
         let rows = input.trim().lines().count();
         let cols = input.trim().lines()
             .map(|line| line.trim().chars().count()).max().unwrap();
         let mut board = Board {
-            grid: HashMap::new(),
-            segs: LinkedList::new(),
+            grid: vec!['.';rows*cols],
+            empty: HashSet::new(),
             area: 0usize,
             fill: 0usize,
             rows: rows,
             cols: cols,
-            serial: serial,
         };
         // Read the input string, storing fixed tile values.
         for (r,line) in input.trim().lines().enumerate() {
             for (c,ch) in line.trim().chars().enumerate() {
-                let rc: RowCol = (r as i64, c as i64);
-                if ch != '#' {
-                    board.area += 1;
-                    board.fill_tile(rc, ch);
-                }
+                let rc = (r as i64, c as i64);
+                if ch == '.' { board.empty.insert(rc); }
+                else         { board.fill += 1; }
+                if ch != '#' { board.area += 1; }
+                board.grid[cols*r+c] = ch;
             }
         }
         if DEBUG_VERBOSE > 1 { board.print_grid("Before"); }
         // Start filling in unknown tiles as best we can.
-        board.fill_obvious();
+        let changed = board.fill_obvious();
         if DEBUG_VERBOSE > 1 { board.print_grid("After"); }
+        assert!(board.validate(&changed));
         return board;
     }
 
-    // Check if a given location is empty.
-    fn is_empty(&self, rc:&RowCol) -> bool {
-        if let Some(&ch) = self.grid.get(rc) {
-            return ch == '.';
+    // Convert row and column to array-index, or vice-versa.
+    fn rc2idx(&self, rc:&RowCol) -> Option<usize> {
+        if 0 <= rc.0 && rc.0 < self.rows as i64
+        && 0 <= rc.1 && rc.1 < self.cols as i64 {
+            Some(self.cols * (rc.0 as usize) + (rc.1 as usize))
         } else {
-            return false;
+            None
         }
     }
 
-    // Count the number of complete loop(s).
-    fn count_loops(&self) -> usize {
-        self.segs.iter().filter(|seg| seg.is_loop()).count()
+    // Get the tile at a given location.
+    fn get_tile(&self, rc:&RowCol) -> char {
+        if let Some(idx) = self.rc2idx(rc) {self.grid[idx]} else {'#'}
     }
 
-    // Identify loose ends for all open segments, with overlap-count.
-    fn loose_ends(&self) -> HashMap<RowCol, usize> {
-        let mut count = HashMap::new();
-        for seg in self.segs.iter() {
-            if !seg.is_loop() {
-                *count.entry(seg.next.0).or_insert(0) += 1;
-                *count.entry(seg.next.1).or_insert(0) += 1;
-            }
+    // Set the tile at a given location.
+    fn set_tile(&mut self, rc:&RowCol, ch:char) {
+        if let Some(idx) = self.rc2idx(rc) {
+            assert_eq!(self.grid[idx], '.', "Tile already filled.");
+            assert_ne!(ch, '.', "Cannot set filled tile to empty.");
+            self.grid[idx] = ch;
+            self.fill += 1;
+            self.empty.remove(rc);
+        } else {
+            panic!("Out of bounds.");
         }
-        return count;
     }
 
-    // Is there a loop that doesn't fill the board? (Unsolveable)
-    fn has_small_loop(&self) -> bool {
-        let empty = self.area - self.fill;
-        let loops = self.count_loops();
-        return (loops > 1) || (loops > 0 && empty > 0);
-    }
-
-    // Does any partial segment end in a dead-end? (Unsolveable)
-    fn has_dead_end(&self) -> bool {
-        let ok = self.is_solved() || self.segs.iter()
-            .all(|seg| self.is_empty(&seg.next.0)
-                    && self.is_empty(&seg.next.1));
-        return !ok;
-    }
-
-    // Do three or more segments want the same next tile? (Unsolveable)
-    fn has_triple_point(&self) -> bool {
-        self.loose_ends().values().any(|&ct| ct >= 3)
+    // Is the designated location empty?
+    fn is_empty(&self, rc: &RowCol) -> bool {
+        self.get_tile(rc) == '.'
     }
 
     // Is this board in a fully-solved state?
     fn is_solved(&self) -> bool {
-        (self.area == self.fill) && (self.count_loops() == 1)
+        self.empty.is_empty()
     }
 
-    // For a given empty location, check adjacent tiles to determine
+    // For a given location, check adjacent tiles to determine
     // which directions have formed or could form a connection.
     fn can_connect(&self, rc:&RowCol) -> Mask {(
-        match *self.grid.get(&rc_n(rc)).unwrap_or(&'#') {
+        match self.get_tile(&rc_n(rc)) {
             '.' | '|' | 'F' | '7' => MASK_N, _ => 0} |
-        match *self.grid.get(&rc_s(rc)).unwrap_or(&'#') {
+        match self.get_tile(&rc_s(rc)) {
             '.' | '|' | 'L' | 'J' => MASK_S, _ => 0} |
-        match *self.grid.get(&rc_e(rc)).unwrap_or(&'#') {
+        match self.get_tile(&rc_e(rc)) {
             '.' | '-' | '7' | 'J' => MASK_E, _ => 0} |
-        match *self.grid.get(&rc_w(rc)).unwrap_or(&'#') {
+        match self.get_tile(&rc_w(rc)) {
             '.' | '-' | 'F' | 'L' => MASK_W, _ => 0}
     )}
 
-    // For a given empty location, check adjacent tiles to determine
+    // For a given location, check adjacent tiles to determine
     // which directions have already formed a connection.
     fn must_connect(&self, rc:&RowCol) -> Mask {(
-        match *self.grid.get(&rc_n(rc)).unwrap_or(&'#') {
+        match self.get_tile(&rc_n(rc)) {
             '|' | 'F' | '7' => MASK_N, _ => 0} |
-        match *self.grid.get(&rc_s(rc)).unwrap_or(&'#') {
+        match self.get_tile(&rc_s(rc)) {
             '|' | 'L' | 'J' => MASK_S, _ => 0} |
-        match *self.grid.get(&rc_e(rc)).unwrap_or(&'#') {
+        match self.get_tile(&rc_e(rc)) {
             '-' | '7' | 'J' => MASK_E, _ => 0} |
-        match *self.grid.get(&rc_w(rc)).unwrap_or(&'#') {
+        match self.get_tile(&rc_w(rc)) {
             '-' | 'F' | 'L' => MASK_W, _ => 0}
     )}
 
-    // Create a single tile, or fill in an empty tile.
-    // Non-empty tiles are automatically added to the segment list.
-    fn fill_tile(&mut self, rc:RowCol, tile:char) {
-        if let Some(prev) = self.grid.insert(rc, tile) {
-            assert_eq!(prev, '.', "Tile at ({}, {}) is already filled.", rc.0, rc.1);
-        }
-        if tile != '.' {
-            self.fill += 1;
-            let mut iter = self.segs.extract_if(|seg| seg.adj(rc, tile));
-            if let Some(mut seg0) = iter.next() {
-                // Add the new tile to the first adjacent segment.
-                // If there's a second, merge it and discard.
-                // There should never be a third.
-                assert!(seg0.extend(rc, tile));
-                if let Some(seg1) = iter.next() {
-                    assert!(seg0.merge(seg1));
-                }
-                if let Some(_) = iter.next() {
-                    panic!("Unexpected three-segment merge.");
-                }
-                self.segs.push_back(seg0);
-            } else {
-                // No adjacent segments, create a new one.
-                let seg0 = Segment::new(rc, tile);
-                self.segs.push_back(seg0);
-            }
-        }
+    // For a given location, determine which directions are connected.
+    fn is_connected(&self, rc:&RowCol) -> Mask {
+        char2mask(self.get_tile(rc))
     }
 
-    // Fill in fully-constrained tiles.
-    fn fill_obvious(&mut self) {
-        // Check if there's any obvious choices:
-        //  * Seed queue with all unknown tiles.
-        //  * Inspect adjacent tiles for connection options.
-        //  * After filling an unknown, revisit all adjacent tiles.
-        let mut queue: VecDeque<RowCol> = self.grid.iter()
-            .filter(|(_,ch)| **ch == '.')
-            .map(|(rc,_)| *rc).collect();
-        while let Some(rc) = queue.pop_front() {
-            for mask in [self.can_connect(&rc), self.must_connect(&rc)] {
-                if let Some(ch) = mask2char(mask) {
-                    for next in rc_adj(&rc).into_iter() {
-                        if self.is_empty(&next) && !queue.contains(&next) {
-                            queue.push_back(next);
-                        }
+    // Fill in tiles that can be constrained by immediate neighbors.
+    // Return a list of changed tile locations.
+    fn fill_obvious(&mut self) -> HashSet<RowCol> {
+        // Seed working queue with all empty tiles, inspect each one,
+        // then revisit empty tiles adjacent to any changes.
+        let mut changed = HashSet::new();
+        let mut queue = self.empty.clone();
+        while let Some(rc) = queue.iter().next().cloned() {
+            queue.remove(&rc);  // No built-in "pop" method.
+            let tile = mask2char(self.can_connect(&rc))
+                   .or(mask2char(self.must_connect(&rc)));
+            if let Some(ch) = tile {
+                for next in rc_adj(&rc).into_iter() {
+                    if self.is_empty(&next) && !queue.contains(&next) {
+                        queue.insert(next);
                     }
-                    self.fill_tile(rc, ch); break;
                 }
+                self.set_tile(&rc, ch);
+                changed.insert(rc);
             }
         }
+        return changed;
     }
 
     // Print a summary of the grid state, for diagnostics.
     fn print_headline(&self, label: &str) {
-        println!("{}: {} / {} tiles, {} segments",
-            label, self.fill, self.area, self.segs.len());
+        println!("{}: {} / {} tiles", label, self.fill, self.area);
     }
 
     // Print the grid state, for diagnostics.
     fn print_grid(&self, label: &str) {
-        // Identify loose ends for all open segments.
-        // All of these loose ends should be open space.
-        let next = self.loose_ends();
-        assert!(next.keys().all(|&rc| self.grid.get(&rc) == Some(&'.')));
-        // Print the ASCII-art grid, substituting '*' for loose ends.
         self.print_headline(label);
         for r in 0..self.rows {
             print!("  ");
             for c in 0..self.cols {
-                let rc = (r as i64, c as i64);
-                let ch1 = self.grid.get(&rc).cloned().unwrap_or('#');
-                let ch2 = if next.contains_key(&rc) {'*'} else {ch1};
-                print!("{}", ch2);
+                print!("{}", self.grid[self.cols*r + c]);
             }
             println!();
         }
     }
 
     // Calculate the repair time using the designated method.
-    fn score(&self) -> i64 {
-        let mut total = 0i64;
-        for (rc, ch) in self.grid.iter() {
-            let base: i64 = match ch {
-                '|' => 2,
-                '-' => 3,
-                'F' => 5,
-                '7' => 7,
-                'L' => 11,
-                'J' => 13,
-                _   => 0,
-            };
-            let mult = 1 + rc.0 + 1000*rc.1;
-            total += base * mult;
+    fn score(&self) -> usize {
+        let mut total = 0usize;
+        for r in 0..self.rows {
+            for c in 0..self.cols {
+                let ch = self.grid[self.cols*r + c];
+                let base: usize = match ch {
+                    '|' => 2,
+                    '-' => 3,
+                    'F' => 5,
+                    '7' => 7,
+                    'L' => 11,
+                    'J' => 13,
+                    _   => 0,
+                };
+                total += base * (1 + r + 1000*c);
+            }
         }
         return total;
     }
 
-    // Suggest next move(s) to continue filling in the board.
-    // If MODE_ONE_SEG is set, only consider the head of one Segment.
-    // Otherwise, suggest all branches from all open Segments.
-    fn suggest(&self) -> Vec<(RowCol,char)> {
-        let mut result = Vec::new();
-        for seg in self.segs.iter() {
-            for rc in [seg.next.0, seg.next.1] {
-                assert!(self.is_empty(&rc));
-                let mask1 = !self.can_connect(&rc);
-                let mask2 = self.must_connect(&rc);
-                let ext = ['|', '-', 'F', '7', 'L', 'J'].into_iter()
-                    .filter(|&ch| char2mask(ch) & mask1 == 0)
-                    .filter(|&ch| char2mask(ch) & mask2 == mask2)
-                    .filter(|&ch| seg.adj(rc, ch))
-                    .map(|ch| (rc, ch));
-                result.extend(ext);
-                if MODE_ONE_SEG { return result; }
-            }
-        }
-        return result;
+    // Helper function for walk_path(...).
+    fn walk_next(&self, step:Step) -> Step {
+        let ch = self.get_tile(&step.0);
+        let dir = match (ch, step.1) {
+            ('|', MASK_N) => MASK_N,
+            ('|', _     ) => MASK_S,
+            ('-', MASK_E) => MASK_E,
+            ('-', _     ) => MASK_W,
+            ('F', MASK_N) => MASK_E,
+            ('F', _     ) => MASK_S,
+            ('7', MASK_N) => MASK_W,
+            ('7', _     ) => MASK_S,
+            ('L', MASK_S) => MASK_E,
+            ('L', _     ) => MASK_N,
+            ('J', MASK_S) => MASK_W,
+            ('J', _     ) => MASK_N,
+            _  => panic!("Unexpected tile in path."),
+        };
+        return step_next((step.0, dir));
     }
 
-    // Identify possible next states.
-    fn search(&self) -> Vec<Self> {
-        let mut queue = Vec::new();
-        for (rc, ch) in self.suggest().into_iter() {
-            let mut next = self.clone();
-            next.fill_tile(rc, ch);
-            if DEBUG_VERBOSE > 1 {
-                println!("Inserting '{}' at ({}, {})", ch, rc.0, rc.1);
-                next.print_grid("Next-Grid");
-            }
-            if SOLVE_PREFILL {
-                next.fill_obvious();
-            }
-            if DEBUG_VERBOSE > 0 {
-                next.print_headline("Search");
-            } else if DEBUG_VERBOSE > 1 {
-                next.print_grid("Fill-Segs");
-            }
-            if next.has_small_loop() || next.has_dead_end() || next.has_triple_point() {
-                if DEBUG_VERBOSE > 1 {
-                    println!("  Unsolvable state:{}{}{}",
-                        if next.has_small_loop()    {" Loop"} else {""},
-                        if next.has_dead_end()      {" Dead"} else {""},
-                        if next.has_triple_point()  {" Trip"} else {""});
-                }
-            } else {
-                queue.push(next);
+    // Walk a path until the end. If it forms a loop, return the size.
+    fn walk_path(&self, start:&RowCol, visited:&mut HashSet<RowCol>) -> Option<usize> {
+        let mut step = (*start, MASK_ANY);
+        let mut count = 0usize;
+        while !self.is_empty(&step.0) && !visited.contains(&step.0) {
+            count += 1;
+            visited.insert(step.0);
+            step = self.walk_next(step);
+            if step.0 == *start { return Some(count); }
+        }
+        return None;
+    }
+
+    // Given a list of recent changes, check for unwinnable conditions.
+    fn validate(&self, changed:&HashSet<RowCol>) -> bool {
+        // Check for mismatched dead-end connections.
+        for rc in changed.iter() {
+            let mask = self.must_connect(rc) & !self.is_connected(rc);
+            if mask > 0 { return false; }
+        }
+        // Check for impossible three-way and four-way connections.
+        for rc in changed.iter() {
+            for adj in rc_adj(rc) {
+                let mask = self.must_connect(&adj);
+                if mask.count_ones() > 2 { return false; }
             }
         }
-        return queue;
+        // Check for isolated loops.
+        // (Keep a cumulative list to avoid duplicate effort.)
+        let mut visited = HashSet::new();
+        for rc in changed.iter() {
+            if let Some(len) = self.walk_path(rc, &mut visited) {
+                if DEBUG_VERBOSE > 1 {
+                    println!("  Loop detected, length = {}", len);
+                }
+                if len < self.area { return false; }
+            }
+        }
+        // All inspections passed.
+        return true;
+    }
+
+    // Apply a change and validate the result.
+    fn apply(&self, rc:RowCol, ch:char) -> Option<Self> {
+        let mut next = self.clone();
+        let mut changed = HashSet::from([rc]);
+        next.set_tile(&rc, ch);
+        if DEBUG_VERBOSE > 1 {
+            println!("Inserting '{}' at ({}, {})", ch, rc.0, rc.1);
+            next.print_grid("Next-Grid");
+        }
+        changed.extend(next.fill_obvious());
+        if DEBUG_VERBOSE > 0 {
+            next.print_headline("Search");
+        } else if DEBUG_VERBOSE > 1 {
+            next.print_grid("Fill-Segs");
+        }
+        if next.validate(&changed) { Some(next) } else { None }
+    }
+
+    // Suggest move pairs to continue filling in the board.
+    fn suggest(&self) -> Vec<(RowCol,char,char)> {
+        let mut accum = Vec::new();
+        for &rc in self.empty.iter() {
+            let mask1 = !self.can_connect(&rc);
+            let mask2 = self.must_connect(&rc);
+            let cvec: Vec<_> = ['|', '-', 'F', '7', 'L', 'J'].into_iter()
+                .filter(|&ch| char2mask(ch) & mask1 == 0)
+                .filter(|&ch| char2mask(ch) & mask2 == mask2)
+                .collect();
+            if cvec.len() == 2 { accum.push((rc, cvec[0], cvec[1])); }
+        }
+        assert!(!accum.is_empty(), "No valid suggestions.");
+        return accum;
+    }
+
+    // Targeted search of paired branches, applying many potential
+    // changes to promote early pruning of the search tree.
+    fn search(&self) -> Vec<Self> {
+        let mut state = self.clone();
+        for pass in 0..2 {
+            for (rc, ch1, ch2) in self.suggest().into_iter() {
+                // Skip this suggestion if it's already OBE.
+                if !state.is_empty(&rc) { continue; }
+                // Try both halves of the branch...
+                let next1 = state.apply(rc, ch1);
+                let next2 = state.apply(rc, ch2);
+                match (pass, next1, next2) {
+                    // If both fail, this entire sub-tree is a dead end.
+                    (_, None, None) => return Vec::new(),
+                    // If only one succeeds, apply that change immediately.
+                    (_, Some(x), None) => state = x,
+                    (_, None, Some(y)) => state = y,
+                    // If both succeed, we need to branch.  Ignore this
+                    // outcome on the first pass for early pruning. On
+                    // subsequent passes, immediately return both branches.
+                    (0, Some(_), Some(_)) => {},
+                    (_, Some(x), Some(y)) => return vec![x,y],
+                }
+            }
+        }
+        // If the second pass didn't find a branch, return the current state.
+        return vec![state];
     }
 
     // Attempt to find a solution that fills the entire board.
@@ -469,25 +376,12 @@ impl Board {
         if self.is_solved() {
             // Special case for already-solved inputs.
             return Some(self.clone());
-        } else if MODE_BREADTH {
-            // Breadth-first search, prioritized by remaining empty space.
-            let mut queue = BinaryHeap::from([self.clone()]);
-            while let Some(state) = queue.pop() {
-                for next in state.search().into_iter() {
-                    if next.is_solved() {
-                        if DEBUG_VERBOSE > 0 { next.print_grid("Final"); }
-                        return Some(next);      // Solution found!
-                    } else {
-                        queue.push(next);       // Continue searching
-                    }
-                }
-            }
         } else {
             // Depth-first search using recursion.
             for next in self.search().into_iter() {
                 if let Some(soln) = next.solve() {
-                    if DEBUG_VERBOSE > 0 { next.print_grid("Final"); }
-                    return Some(soln);          // Solution found!
+                    if DEBUG_VERBOSE > 1 { next.print_grid("Final"); }
+                    return Some(soln);
                 }
             }
         }
@@ -496,11 +390,11 @@ impl Board {
     }
 }
 
-fn part1(input: &str) -> i64 {
+fn part1(input: &str) -> usize {
     Board::new(input).score()
 }
 
-fn part2(input: &str) -> i64 {
+fn part2(input: &str) -> usize {
     Board::new(input).solve().unwrap().score()
 }
 
