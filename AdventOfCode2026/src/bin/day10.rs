@@ -1,6 +1,5 @@
 /// Advent of Code 2026, Day 10
 /// Copyright 2026 by Alex Utter
-// TODO: 1402544052 is too high :(
 
 use aocfetch;
 use std::cmp::Reverse;
@@ -114,7 +113,7 @@ impl Maze {
             .map(|(n,rc)| dist(rc, &self.goals[n]))
             .sum();
         return Node {
-            estm: 2*node.cost + rem_dist,
+            estm: node.cost * node.posn.len() + rem_dist,
             cost: node.cost + 1,
             posn: new_posn,
             goal: node.goal.clone(),
