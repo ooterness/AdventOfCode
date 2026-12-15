@@ -2,6 +2,9 @@
 /// Copyright 2026 by Alex Utter
 
 use aocfetch;
+use std::collections::HashSet;
+
+static DEBUG_VERBOSE: bool = false;
 
 enum Opcode {
     Add(i64),
@@ -48,20 +51,40 @@ impl Instruction {
     fn exec(&self, acc:i64) -> bool {
         match self.cond {
             Condition::Always  => true,
-            Condition::IfLt(x) => acc < x,
-            Condition::IfGt(x) => acc > x,
+            Condition::IfLt(k) => acc < k,
+            Condition::IfGt(k) => acc > k,
         }
     }
 
-    fn run(&self, acc:i64) -> i64 {
+    fn fwd(&self, acc:i64) -> i64 {
         if self.exec(acc) {
             return match self.opcode {
-                Opcode::Add(x) => acc + x,
-                Opcode::Sub(x) => x - acc,
+                Opcode::Add(k) => acc + k,
+                Opcode::Sub(k) => k - acc,
             };
         } else {
             return acc;
         }
+    }
+
+    fn rev(&self, acc: HashSet<i64>) -> HashSet<i64> {
+        // TODO: This solves the example but will take many hours for
+        // the full input as the number of options grows exponentially.
+        let mut result = HashSet::new();
+        for y in acc.into_iter() {
+            // Assuming the instruction was executed, what would acc have been?
+            let x = match self.opcode {
+                Opcode::Add(k) => y - k,
+                Opcode::Sub(k) => k - y,
+            };
+            // Would the conditional have fired?
+            if self.exec(x)     { result.insert(x); }
+            if !self.exec(y)    { result.insert(y); }
+        }
+        if DEBUG_VERBOSE {
+            println!("{} items: {:?}", result.len(), result);
+        }
+        return result;
     }
 }
 
@@ -76,17 +99,24 @@ impl Program {
         Program { lines: prog }
     }
     
-    fn run(&self, init: i64) -> i64 {
-        self.lines.iter().fold(init, |acc, line| line.run(acc))
+    fn fwd(&self, init: i64) -> i64 {
+        self.lines.iter()
+            .fold(init, |acc, line| line.fwd(acc))
+    }
+
+    fn rev(&self, result: i64) -> HashSet<i64> {
+        let init = HashSet::from([result]);
+        self.lines.iter().rev()
+            .fold(init, |acc, line| line.rev(acc))
     }
 }
 
 fn part1(input: &str) -> i64 {
-    Program::new(input).run(2026)
+    Program::new(input).fwd(2026)
 }
 
-fn part2(_input: &str) -> i64 {
-    0 //???
+fn part2(input: &str) -> usize {
+    Program::new(input).rev(2026).iter().count()
 }
 
 const EXAMPLE: &'static str = "\
@@ -108,6 +138,7 @@ fn main() {
     let input = aocfetch::get_data(2026, 11).unwrap();
 
     assert_eq!(part1(EXAMPLE), 3545);
+    assert_eq!(part2(EXAMPLE), 40);
 
     let time = std::time::Instant::now();
     println!("Part 1: {}", part1(&input));
